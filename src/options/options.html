@@ -1294,9 +1294,14 @@
       <div class="modal-dialog" style="max-width: 860px; width: 92vw; max-height: 90vh; display: flex; flex-direction: column;">
         <div class="modal-header">
           <div>
-            <div style="display: flex; align-items: center; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
               <h3 id="modal-episode-title" style="margin: 0; font-size: 16px;">Episode Vocabulary Editor</h3>
               <span id="modal-lang-badge" class="badge badge-neutral" style="font-size: 11px;">Snapshot: ja ➔ zh-CN</span>
+              <div id="curation-lang-editor" style="display: inline-flex; align-items: center; gap: 4px;">
+                <select id="curation-source-lang" class="select-sm" title="Source Language" style="font-size: 11px; padding: 2px 6px; height: 24px;"></select>
+                <span style="font-size: 11px; color: var(--text-muted);">➔</span>
+                <select id="curation-target-lang" class="select-sm" title="Target Language" style="font-size: 11px; padding: 2px 6px; height: 24px;"></select>
+              </div>
             </div>
             <div style="font-size: 12px; color: var(--text-muted); margin-top: 3px;" id="modal-episode-subtitle">
               Review, edit, and enrich vocabulary with the supervisor model before exporting.
@@ -1615,6 +1620,20 @@
                 <input type="checkbox" id="anki-furigana-check" checked />
                 <span data-i18n="ankiFuriganaRuby">Render Japanese reading with Ruby Furigana</span>
               </label>
+            </div>
+          </div>
+
+          <div id="anki-rate-limit-banner" style="display: none; margin-top: 10px; padding: 10px 12px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.45); border-radius: 6px; font-size: 12px; color: #fde68a;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
+              <div>
+                <div style="font-weight: 600; color: #fbbf24;">⚠️ Google TTS Rate Limit (HTTP 429)</div>
+                <div id="anki-rate-limit-msg" style="margin-top: 2px; color: #fef3c7;">
+                  Paused to preserve progress. Please complete human verification, then click Resume.
+                </div>
+              </div>
+              <button type="button" id="btn-anki-open-challenge" class="btn-secondary btn-sm" style="white-space: nowrap; border-color: rgba(245, 158, 11, 0.6); color: #fbbf24;">
+                🔓 Open Verification
+              </button>
             </div>
           </div>
 

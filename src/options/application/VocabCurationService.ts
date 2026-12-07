@@ -12,6 +12,8 @@ import {
 } from './VocabCurationSession';
 import { FieldLockConfig, CurationFieldKey } from './VocabFieldLock';
 import { PhoneticAdapterFactory } from '@shared/infrastructure/phonetic/PhoneticAdapterFactory';
+import { WordLookupResult } from '@shared/domain/entities/SubtitleLearning';
+import { Language, LanguageInfo } from '@shared/domain/value-objects/Language';
 
 const CUSTOM_PROMPT_STORAGE_KEY = 'ncw_curation_custom_prompt';
 const FIELD_LOCKS_STORAGE_KEY = 'ncw_curation_field_locks';
@@ -52,10 +54,14 @@ export class VocabCurationService {
     resolveWordLanguages(
         word: VocabWordItem,
         context?: { sourceLanguage?: string; targetLanguage?: string },
-    ): { sourceLang: string; targetLang: string } {
+    ): { sourceLang: LanguageInfo; targetLang: LanguageInfo } {
         return {
-            sourceLang: word.sourceLang || context?.sourceLanguage || 'ja',
-            targetLang: word.targetLang || context?.targetLanguage || 'zh-CN',
+            sourceLang: Language.resolve(
+                word.sourceLang || context?.sourceLanguage || 'ja',
+            ),
+            targetLang: Language.resolve(
+                word.targetLang || context?.targetLanguage || 'zh-CN',
+            ),
         };
     }
 
@@ -88,12 +94,76 @@ export class VocabCurationService {
             return word;
         }
 
+        return this.applyLookupResult(
+            word,
+            res,
+            sourceLang,
+            targetLang,
+            lockConfig,
+        );
+    }
+
+    /**
+     * Enriches a list of vocabulary items in batch (bounded-concurrency dict lookups + batched LLM calls).
+     */
+    async enrichWordsBatch(
+        words: CuratedVocabWord[],
+        resolveContext: (
+            word: CuratedVocabWord,
+        ) => { sourceLanguage?: string; targetLanguage?: string } | undefined,
+        customPrompt?: string,
+        lockConfig?: FieldLockConfig,
+    ): Promise<CuratedVocabWord[]> {
+        if (words.length === 0) return [];
+
+        const resolvedLangs = words.map((w) =>
+            this.resolveWordLanguages(w, resolveContext(w)),
+        );
+        const items = words.map((w, idx) => ({
+            word: w.word,
+            contextSentence: w.sentence,
+            contextTranslation: w.sentenceTranslation,
+            sourceLang: resolvedLangs[idx].sourceLang,
+            targetLang: resolvedLangs[idx].targetLang,
+            customPrompt: customPrompt?.trim() || undefined,
+            preferredRole: 'vocab' as const,
+        }));
+
+        const results = await this.messageService.lookupWordDefinitionsBatch({
+            items,
+        });
+
+        const enriched = await Promise.all(
+            words.map(async (w, idx) => {
+                const res = results[idx];
+                if (!res) return w;
+                const applied = await this.applyLookupResult(
+                    w,
+                    res,
+                    resolvedLangs[idx].sourceLang,
+                    resolvedLangs[idx].targetLang,
+                    lockConfig,
+                );
+                return { ...w, ...applied };
+            }),
+        );
+
+        return enriched;
+    }
+
+    private async applyLookupResult(
+        word: VocabWordItem,
+        res: WordLookupResult,
+        sourceLang: LanguageInfo,
+        targetLang: LanguageInfo,
+        lockConfig?: FieldLockConfig,
+    ): Promise<VocabWordItem> {
         const isLocked = (field: CurationFieldKey): boolean =>
             lockConfig ? lockConfig.isLocked(field) : false;
 
         let finalPhonetic = word.phonetic;
         if (!isLocked('phonetic')) {
-            const adapter = PhoneticAdapterFactory.getAdapter(sourceLang);
+            const adapter = PhoneticAdapterFactory.getAdapter(sourceLang.code);
             if (adapter) {
                 try {
                     const deterministic = await adapter.getWordReading(word.word);
@@ -121,8 +191,8 @@ export class VocabCurationService {
             sentenceTranslation: isLocked('sentenceTranslation')
                 ? word.sentenceTranslation
                 : res.exampleTranslation || word.sentenceTranslation,
-            sourceLang,
-            targetLang,
+            sourceLang: sourceLang.code,
+            targetLang: targetLang.code,
         };
     }
 

@@ -16,6 +16,7 @@ import { AnkiExportModal } from '../anki/AnkiExportModal';
 import { VocabExportItem } from '../anki/ankiTypes';
 import { TtsAudioService } from '@shared/infrastructure/audio/TtsAudioService';
 import { parseVocabCsv } from '@shared/utils/csvParser';
+import { Language } from '@shared/domain/value-objects/Language';
 import { NCW_I18N } from '@shared/utils/i18n';
 
 export class VocabPreviewEditorModal {
@@ -103,6 +104,9 @@ export class VocabPreviewEditorModal {
                 this.hide();
             }
         });
+
+        // Language selectors (allow editing source / target languages after import or load)
+        this.initLanguageSelectors();
 
         // Prompt Preset Chips
         const chips =
@@ -284,8 +288,13 @@ export class VocabPreviewEditorModal {
                     this.words[0]?.sourceLang ||
                     this.session?.sourceLanguage ||
                     'ja';
+                const defaultTargetLang =
+                    this.words[0]?.targetLang ||
+                    this.session?.targetLanguage ||
+                    'zh-CN';
                 const parsed = parseVocabCsv(text, {
                     sourceLang: defaultLang,
+                    targetLang: defaultTargetLang,
                     defaultShowTitle: file.name.replace(/\.[^/.]+$/, ''),
                 });
 
@@ -308,6 +317,10 @@ export class VocabPreviewEditorModal {
                 }
 
                 this.setImportedMode(true);
+                this.syncLanguageSelectors(
+                    this.words[0]?.sourceLang || defaultLang,
+                    this.words[0]?.targetLang || defaultTargetLang,
+                );
                 this.selectedIndices.clear();
                 this.updateSelectionUI();
                 this.renderWordRows();
@@ -431,6 +444,10 @@ export class VocabPreviewEditorModal {
         if (badgeEl) {
             badgeEl.textContent = this.session.badgeText;
         }
+        this.syncLanguageSelectors(
+            this.words[0]?.sourceLang || this.session.sourceLanguage,
+            this.words[0]?.targetLang || this.session.targetLanguage,
+        );
         if (subtitleEl) {
             subtitleEl.textContent = this.session.subtitle;
         }
@@ -1130,31 +1147,32 @@ export class VocabPreviewEditorModal {
 
         let completed = 0;
         try {
-            for (const idx of indicesToEnrich) {
-                const w = this.words[idx];
-                if (!w) continue;
+            const targetWords = indicesToEnrich
+                .map((idx) => this.words[idx])
+                .filter((w): w is CuratedVocabWord => Boolean(w));
 
-                if (statusEl) {
-                    statusEl.textContent = `✨ Enriching ${completed + 1}/${indicesToEnrich.length} [${w.word}] (Supervisor)...`;
-                }
-
-                const originEp = this.session.findEpisodeForWord(w);
-                const enriched = await this.curationService.enrichWord(
-                    w,
-                    originEp,
-                    customPrompt,
-                    this.fieldLockConfig,
-                );
-                this.words[idx] = {
-                    ...w,
-                    ...enriched,
-                };
-                completed++;
+            if (statusEl) {
+                statusEl.textContent = `✨ Batch enriching ${targetWords.length} word(s)...`;
             }
+
+            const enrichedList = await this.curationService.enrichWordsBatch(
+                targetWords,
+                (w) => this.session?.findEpisodeForWord(w),
+                customPrompt,
+                this.fieldLockConfig,
+            );
+
+            enrichedList.forEach((enriched, pos) => {
+                const targetIdx = indicesToEnrich[pos];
+                if (targetIdx !== undefined && this.words[targetIdx]) {
+                    this.words[targetIdx] = enriched;
+                    completed++;
+                }
+            });
 
             this.renderWordRows();
             this.onToast(
-                `🎉 Enriched ${completed} word(s) with supervisor model!`,
+                `🎉 Enriched ${completed} word(s) in batch!`,
             );
         } catch {
             this.onToast('Batch enrichment encountered an error');
@@ -1170,6 +1188,79 @@ export class VocabPreviewEditorModal {
                 statusEl.style.display = 'none';
             }
         }
+    }
+
+    private initLanguageSelectors(): void {
+        const srcSelect = document.getElementById(
+            'curation-source-lang',
+        ) as HTMLSelectElement | null;
+        const tgtSelect = document.getElementById(
+            'curation-target-lang',
+        ) as HTMLSelectElement | null;
+        if (!srcSelect || !tgtSelect) return;
+
+        const languages = Language.getAll();
+        const populate = (select: HTMLSelectElement) => {
+            select.innerHTML = '';
+            for (const lang of languages) {
+                const opt = document.createElement('option');
+                opt.value = lang.code;
+                opt.textContent = `${lang.name} (${lang.code})`;
+                select.appendChild(opt);
+            }
+        };
+
+        populate(srcSelect);
+        populate(tgtSelect);
+
+        const onLangChange = () => {
+            this.applySessionLanguageChange(srcSelect.value, tgtSelect.value);
+        };
+        srcSelect.addEventListener('change', onLangChange);
+        tgtSelect.addEventListener('change', onLangChange);
+    }
+
+    private syncLanguageSelectors(src: string, tgt: string): void {
+        const srcSelect = document.getElementById(
+            'curation-source-lang',
+        ) as HTMLSelectElement | null;
+        const tgtSelect = document.getElementById(
+            'curation-target-lang',
+        ) as HTMLSelectElement | null;
+        if (!srcSelect || !tgtSelect) return;
+
+        const setSelectValue = (select: HTMLSelectElement, rawLang: string) => {
+            const code = Language.resolve(rawLang)?.code || rawLang;
+            if (!Array.from(select.options).some((o) => o.value === code)) {
+                const opt = document.createElement('option');
+                opt.value = code;
+                opt.textContent = code;
+                select.appendChild(opt);
+            }
+            select.value = code;
+        };
+
+        setSelectValue(srcSelect, src);
+        setSelectValue(tgtSelect, tgt);
+    }
+
+    private applySessionLanguageChange(
+        newSourceLang: string,
+        newTargetLang: string,
+    ): void {
+        if (!newSourceLang || !newTargetLang) return;
+        this.words = this.words.map((w) => ({
+            ...w,
+            sourceLang: newSourceLang,
+            targetLang: newTargetLang,
+        }));
+        this.session?.updateLanguages(newSourceLang, newTargetLang);
+
+        const badgeEl = document.getElementById('modal-lang-badge');
+        if (badgeEl && !this.isImportedMode) {
+            badgeEl.textContent = `Snapshot: ${newSourceLang} ➔ ${newTargetLang}`;
+        }
+        this.renderWordRows();
     }
 
     public setImportedMode(isImported: boolean): void {

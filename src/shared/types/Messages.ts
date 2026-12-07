@@ -25,6 +25,7 @@ import {
     LearningCueItem,
     WordLookupRequest,
     WordLookupResult,
+    BatchWordLookupRequest,
 } from '../domain/entities/SubtitleLearning';
 import {
     WatchSession,
@@ -45,6 +46,7 @@ export {
     LearningCueItem,
     WordLookupRequest,
     WordLookupResult,
+    BatchWordLookupRequest,
     WatchSession,
     ShowWatchSummary,
     WatchHistoryStats,
@@ -329,6 +331,14 @@ export type MessagePayloadMap = {
     NCW_LOOKUP_WORD_DEFINITION: {
         request: WordLookupRequest;
         response: { success: boolean; data?: WordLookupResult; error?: string };
+    };
+    NCW_LOOKUP_VOCAB_BATCH: {
+        request: BatchWordLookupRequest;
+        response: {
+            success: boolean;
+            data?: Array<WordLookupResult | null>;
+            error?: string;
+        };
     };
     NCW_GET_PHONETIC_READING: {
         request: {

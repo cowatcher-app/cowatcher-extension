@@ -8,6 +8,7 @@ import {
 import {
     AnkiExportOptions,
     AnkiFieldMapping,
+    AnkiSyncResumeState,
     AnkiTtsMode,
     CoWatcherFieldKey,
     VocabExportItem,
@@ -78,6 +79,8 @@ export class AnkiExportModal {
     private isConnected: boolean = false;
     private pollIntervalId: number | null = null;
     private currentAudio: HTMLAudioElement | null = null;
+    private pendingResumeState: AnkiSyncResumeState | null = null;
+    private pendingChallengeUrl: string | null = null;
 
     // Template editor state
     private currentEditingModel: string = DEFAULT_COWATCHER_MODEL_NAME;
@@ -316,6 +319,9 @@ export class AnkiExportModal {
     ): Promise<void> {
         if (!this.modalEl) return;
         this.currentItems = items;
+        this.pendingResumeState = null;
+        this.pendingChallengeUrl = null;
+        this.hideRateLimitBanner();
 
         const countEl = document.getElementById('anki-modal-item-count');
         const customDeckInput = document.getElementById(
@@ -1258,11 +1264,44 @@ export class AnkiExportModal {
         };
     }
 
+    private showRateLimitBanner(
+        challengeUrl: string,
+        completed: number,
+        total: number,
+    ): void {
+        this.pendingChallengeUrl = challengeUrl;
+        const banner = document.getElementById('anki-rate-limit-banner');
+        const msgEl = document.getElementById('anki-rate-limit-msg');
+        const btnChallenge = document.getElementById('btn-anki-open-challenge');
+        if (msgEl) {
+            msgEl.textContent = `Paused at ${completed}/${total} words (progress preserved). Open verification in browser, complete it, then click Resume.`;
+        }
+        if (banner) {
+            banner.style.display = 'block';
+        }
+        if (btnChallenge && !btnChallenge.dataset.bound) {
+            btnChallenge.dataset.bound = '1';
+            btnChallenge.addEventListener('click', () => {
+                if (this.pendingChallengeUrl) {
+                    window.open(this.pendingChallengeUrl, '_blank', 'noopener');
+                }
+            });
+        }
+    }
+
+    private hideRateLimitBanner(): void {
+        const banner = document.getElementById('anki-rate-limit-banner');
+        if (banner) {
+            banner.style.display = 'none';
+        }
+    }
+
     private async handleDirectSync(): Promise<void> {
         const btnSync = document.getElementById(
             'btn-anki-modal-sync',
         ) as HTMLButtonElement | null;
-        const origText = btnSync?.innerHTML || '🎴 Direct Sync to Anki';
+        const defaultSyncText =
+            NCW_I18N.t('ankiBtnDirectSync') || '🎴 Direct Sync to Anki';
 
         try {
             if (btnSync) {
@@ -1276,9 +1315,37 @@ export class AnkiExportModal {
             const res = await this.ankiService.syncToAnki(
                 this.currentItems,
                 options,
+                {
+                    resumeState: this.pendingResumeState || undefined,
+                    onProgress: (completed, total, currentWord) => {
+                        if (btnSync) {
+                            btnSync.innerHTML = `⏳ Audio ${completed + 1}/${total}: ${escapeHtml(currentWord.slice(0, 14))}`;
+                        }
+                    },
+                },
             );
 
+            if (res.rateLimited && res.resumeState) {
+                this.pendingResumeState = res.resumeState;
+                const challengeUrl =
+                    res.challengeUrl || 'https://translate.google.com/';
+                this.showRateLimitBanner(
+                    challengeUrl,
+                    res.resumeState.nextIndex,
+                    this.currentItems.length,
+                );
+                if (btnSync) {
+                    btnSync.disabled = !this.isConnected;
+                    btnSync.innerHTML = `▶️ Resume Sync (${res.resumeState.nextIndex}/${this.currentItems.length})`;
+                }
+                window.open(challengeUrl, '_blank', 'noopener');
+                return;
+            }
+
             if (res.success) {
+                this.pendingResumeState = null;
+                this.pendingChallengeUrl = null;
+                this.hideRateLimitBanner();
                 let msg = `🎉 Added ${res.added} cards to Anki [${res.deckName}]!`;
                 if (res.duplicate > 0) {
                     msg += ` (${res.duplicate} duplicate${res.duplicate === 1 ? '' : 's'} skipped)`;
@@ -1289,14 +1356,17 @@ export class AnkiExportModal {
                 alert(
                     `❌ AnkiConnect sync failed:\n${res.errors.join('\n') || 'Unknown error'}`,
                 );
+                if (btnSync) {
+                    btnSync.disabled = !this.isConnected;
+                    btnSync.innerHTML = defaultSyncText;
+                }
             }
         } catch (err: unknown) {
             const msg = err instanceof Error ? err.message : String(err);
             alert(`❌ Error connecting to AnkiConnect: ${msg}`);
-        } finally {
             if (btnSync) {
                 btnSync.disabled = !this.isConnected;
-                btnSync.innerHTML = origText;
+                btnSync.innerHTML = defaultSyncText;
             }
         }
     }

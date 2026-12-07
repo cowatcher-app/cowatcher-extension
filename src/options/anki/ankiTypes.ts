@@ -47,12 +47,25 @@ export interface AnkiCard {
     tags: string[];
 }
 
+export interface AnkiSyncResumeState {
+    nextIndex: number;
+    audioMapEntries: Array<[string, string]>;
+}
+
+export interface AnkiSyncControlOptions {
+    resumeState?: AnkiSyncResumeState;
+    onProgress?: (completed: number, total: number, currentWord: string) => void;
+}
+
 export interface AnkiExportResult {
     success: boolean;
     added: number;
     duplicate: number;
     errors: string[];
     deckName: string;
+    rateLimited?: boolean;
+    challengeUrl?: string;
+    resumeState?: AnkiSyncResumeState;
 }
 
 export interface VocabExportItem {

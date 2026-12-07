@@ -783,6 +783,17 @@ export class BackgroundMessageService {
                         return true;
                     }
 
+                    case NCW_CONSTANTS.MESSAGE_TYPES.LOOKUP_VOCAB_BATCH: {
+                        this.vocabService
+                            .lookupWordDefinitionsBatch(message)
+                            .then((res) => {
+                                sendResponse(
+                                    res as MessagePayloadMap[typeof NCW_CONSTANTS.MESSAGE_TYPES.LOOKUP_VOCAB_BATCH]['response'],
+                                );
+                            });
+                        return true;
+                    }
+
                     case NCW_CONSTANTS.MESSAGE_TYPES.GET_PHONETIC_READING: {
                         const adapter = PhoneticAdapterFactory.getAdapter(
                             message.lang,

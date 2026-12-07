@@ -5,6 +5,13 @@ import { Language } from '@shared/domain/value-objects/Language';
  * Handles high-fidelity cloud audio streaming, language resolution via Language domain object,
  * and base64 audio serialization for Anki & preview playback.
  */
+export interface TtsFetchResult {
+    base64: string | null;
+    rateLimited?: boolean;
+    challengeUrl?: string;
+    status?: number;
+}
+
 export class TtsAudioService {
     /**
      * Checks if cloud TTS audio generation is supported for the given language.
@@ -37,14 +44,14 @@ export class TtsAudioService {
     }
 
     /**
-     * Fetches high-fidelity audio binary stream and returns base64 string.
+     * Fetches high-fidelity audio binary stream with explicit 429 / CAPTCHA gate detection.
      */
-    static async fetchAudioBase64(
+    static async fetchAudioBase64Detailed(
         text: string,
         lang: string,
-    ): Promise<string | null> {
+    ): Promise<TtsFetchResult> {
         const cleanText = (text || '').trim();
-        if (!cleanText) return null;
+        if (!cleanText) return { base64: null };
 
         const url = this.getAudioUrl(cleanText, lang);
 
@@ -54,9 +61,20 @@ export class TtsAudioService {
             const res = await fetch(url, { signal: controller.signal });
             clearTimeout(timer);
 
-            if (!res.ok) return null;
+            if (res.status === 429 || (res.url && res.url.includes('/sorry/'))) {
+                return {
+                    base64: null,
+                    rateLimited: true,
+                    challengeUrl: res.url || url,
+                    status: res.status,
+                };
+            }
+
+            if (!res.ok) return { base64: null, status: res.status };
             const arrayBuffer = await res.arrayBuffer();
-            if (!arrayBuffer || arrayBuffer.byteLength === 0) return null;
+            if (!arrayBuffer || arrayBuffer.byteLength === 0) {
+                return { base64: null, status: res.status };
+            }
 
             // Safe chunked Base64 conversion
             const uint8 = new Uint8Array(arrayBuffer);
@@ -68,9 +86,20 @@ export class TtsAudioService {
                     uint8.subarray(i, i + chunkSize) as unknown as number[],
                 );
             }
-            return btoa(binary);
+            return { base64: btoa(binary), status: res.status };
         } catch {
-            return null;
+            return { base64: null };
         }
+    }
+
+    /**
+     * Fetches high-fidelity audio binary stream and returns base64 string.
+     */
+    static async fetchAudioBase64(
+        text: string,
+        lang: string,
+    ): Promise<string | null> {
+        const res = await this.fetchAudioBase64Detailed(text, lang);
+        return res.base64;
     }
 }

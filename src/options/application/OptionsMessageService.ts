@@ -12,6 +12,7 @@ import { LanguageInfo } from '@shared/domain/value-objects/Language';
 import {
     WordLookupRequest,
     WordLookupResult,
+    BatchWordLookupRequest,
 } from '@shared/domain/entities/SubtitleLearning';
 import { CredentialVaultStatus } from '@shared/domain/entities/CredentialVault';
 import { ExtensionSettings } from '@shared/domain/constants/SettingsDefaults';
@@ -119,6 +120,16 @@ export class OptionsMessageService {
             req,
         );
         return res && res.success && res.data ? res.data : null;
+    }
+
+    async lookupWordDefinitionsBatch(
+        req: BatchWordLookupRequest,
+    ): Promise<Array<WordLookupResult | null>> {
+        const res = await ContentBackgroundBus.send(
+            NCW_CONSTANTS.MESSAGE_TYPES.LOOKUP_VOCAB_BATCH,
+            req,
+        );
+        return res && res.success && Array.isArray(res.data) ? res.data : [];
     }
 
     async resetVocabData(movieId: string): Promise<boolean> {

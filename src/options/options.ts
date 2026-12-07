@@ -1906,8 +1906,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         try {
             const text = await file.text();
             const srcLang = getVocabLanguage();
+            const tgtLang =
+                Language.resolve(currentSettings.targetLanguage)?.code ||
+                'zh-CN';
             const parsed = parseVocabCsv(text, {
                 sourceLang: srcLang,
+                targetLang: tgtLang,
                 defaultShowTitle: file.name.replace(/\.[^/.]+$/, ''),
             });
 
@@ -1921,13 +1925,17 @@ document.addEventListener('DOMContentLoaded', async () => {
                 {
                     title: `Imported CSV: ${file.name}`,
                     sourceLang: srcLang,
+                    targetLang: tgtLang,
                     intent: 'review',
                     onExportAnki: (curatedWords) => {
                         const items = collectCuratedAnkiItems(
                             curatedWords,
                             file.name,
                         );
-                        ankiModal.show(items, srcLang);
+                        ankiModal.show(
+                            items,
+                            curatedWords[0]?.sourceLang || srcLang,
+                        );
                     },
                 },
             );

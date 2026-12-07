@@ -10,6 +10,7 @@ import {
     VocabWordItem,
     WordLookupRequest,
     WordLookupResult,
+    BatchWordLookupRequest,
 } from '@shared/types/Messages';
 import { ITrackCacheRepository } from '@shared/domain/repositories/ITrackCacheRepository';
 import { TrackCacheRepositoryFactory } from '../../infrastructure/cache/TrackCacheRepositoryFactory';
@@ -333,6 +334,366 @@ export class VocabService {
         return { success: true };
     }
 
+    private async resolveActiveLookupRole(
+        preferredRole?: 'vocab' | 'supervisor' | 'translator',
+    ): Promise<LlmRole | null> {
+        if (await this.llmService.isVocabActive()) return 'vocab';
+        if (
+            preferredRole === 'supervisor' &&
+            (await this.llmService.isSupervisorActive())
+        ) {
+            return 'supervisor';
+        }
+        if (await this.llmService.isSupervisorActive()) return 'supervisor';
+        if (await this.llmService.isTranslatorActive()) return 'translator';
+        return null;
+    }
+
+    private async runWithConcurrency<T, R>(
+        items: T[],
+        limit: number,
+        worker: (item: T, index: number) => Promise<R>,
+    ): Promise<R[]> {
+        const results = new Array<R>(items.length);
+        let nextIndex = 0;
+        const workerCount = Math.min(Math.max(1, limit), items.length);
+
+        const runners = Array.from({ length: workerCount }, async () => {
+            while (nextIndex < items.length) {
+                const idx = nextIndex++;
+                results[idx] = await worker(items[idx], idx);
+            }
+        });
+
+        await Promise.all(runners);
+        return results;
+    }
+
+    private async resolveLemmaAndDictMeaning(
+        req: WordLookupRequest,
+    ): Promise<{
+        adapter: ReturnType<typeof PhoneticAdapterFactory.getAdapter>;
+        detectedLemma: string;
+        primaryLemma: string;
+        dictMeaning: string | null;
+        reading: string;
+    }> {
+        const { word, sourceLang, targetLang } = req;
+        const adapter = PhoneticAdapterFactory.getAdapter(sourceLang.code);
+        let detectedLemma = word;
+        if (adapter) {
+            try {
+                detectedLemma = await adapter.getLemma(word);
+            } catch {
+                // ignore
+            }
+        }
+        const primaryLemma =
+            detectedLemma &&
+            detectedLemma.toLowerCase() !== word.toLowerCase()
+                ? detectedLemma
+                : '';
+
+        let dictMeaning: string | null = null;
+        if (adapter && typeof adapter.getMeaning === 'function') {
+            try {
+                dictMeaning = await adapter.getMeaning(
+                    primaryLemma || word,
+                    targetLang.code,
+                    { sourceLang: sourceLang.code },
+                );
+                if (!dictMeaning && primaryLemma) {
+                    dictMeaning = await adapter.getMeaning(
+                        word,
+                        targetLang.code,
+                        { sourceLang: sourceLang.code },
+                    );
+                }
+            } catch {
+                dictMeaning = null;
+            }
+        }
+
+        let reading = '';
+        if (adapter) {
+            try {
+                reading = await adapter.getWordReading(
+                    primaryLemma || detectedLemma || word,
+                );
+            } catch {
+                reading = '';
+            }
+        }
+
+        return { adapter, detectedLemma, primaryLemma, dictMeaning, reading };
+    }
+
+    private async lookupGeneralDictMeaning(
+        word: string,
+        primaryLemma: string,
+        sourceLang: LanguageInfo,
+        targetLang: LanguageInfo,
+    ): Promise<string | null> {
+        try {
+            const generalAdapter = PhoneticAdapterFactory.getAdapter('general');
+            if (
+                generalAdapter &&
+                typeof generalAdapter.getMeaning === 'function'
+            ) {
+                let generalMeaning = await generalAdapter.getMeaning(
+                    primaryLemma || word,
+                    targetLang.code,
+                    { sourceLang: sourceLang.code },
+                );
+                if (!generalMeaning && primaryLemma) {
+                    generalMeaning = await generalAdapter.getMeaning(
+                        word,
+                        targetLang.code,
+                        { sourceLang: sourceLang.code },
+                    );
+                }
+                return generalMeaning;
+            }
+        } catch {
+            // ignore
+        }
+        return null;
+    }
+
+    async lookupWordDefinitionsBatch(
+        req: BatchWordLookupRequest,
+    ): Promise<{
+        success: boolean;
+        data?: Array<WordLookupResult | null>;
+        error?: string;
+    }> {
+        const items = Array.isArray(req?.items) ? req.items : [];
+        if (items.length === 0) {
+            return { success: true, data: [] };
+        }
+
+        const DICT_CONCURRENCY = 4;
+        const LLM_BATCH_SIZE = 12;
+        const LLM_CONCURRENCY = 2;
+
+        // 1. Resolve local morphology/phonetics + online dictionary meaning with bounded concurrency
+        const preResolved = await this.runWithConcurrency(
+            items,
+            DICT_CONCURRENCY,
+            async (item) => {
+                if (!item?.word) return null;
+                return this.resolveLemmaAndDictMeaning(item);
+            },
+        );
+
+        const finalResults: Array<WordLookupResult | null> = new Array(
+            items.length,
+        ).fill(null);
+
+        const role = await this.resolveActiveLookupRole(items[0]?.preferredRole);
+
+        // 2. If an LLM role is active, batch items by (sourceLang, targetLang, customPrompt)
+        if (role) {
+            type GroupEntry = {
+                originalIndex: number;
+                req: WordLookupRequest;
+                pre: NonNullable<(typeof preResolved)[number]>;
+            };
+            const groups = new Map<string, GroupEntry[]>();
+            for (let i = 0; i < items.length; i++) {
+                const pre = preResolved[i];
+                if (!pre) continue;
+                const key = `${items[i].sourceLang.code}::${items[i].targetLang.code}::${items[i].customPrompt?.trim() || ''}`;
+                const list = groups.get(key);
+                const entry = { originalIndex: i, req: items[i], pre };
+                if (list) list.push(entry);
+                else groups.set(key, [entry]);
+            }
+
+            const chunks: GroupEntry[][] = [];
+            for (const entries of groups.values()) {
+                for (let i = 0; i < entries.length; i += LLM_BATCH_SIZE) {
+                    chunks.push(entries.slice(i, i + LLM_BATCH_SIZE));
+                }
+            }
+
+            await this.runWithConcurrency(chunks, LLM_CONCURRENCY, async (chunk) => {
+                const { sourceLang, targetLang, customPrompt } = chunk[0].req;
+                const customInstruction = customPrompt?.trim()
+                    ? `\nCustom Instructions from User:\n${customPrompt.trim()}\n`
+                    : '';
+
+                const payloadItems = chunk.map((entry, idx) => ({
+                    index: idx,
+                    word: entry.req.word,
+                    detectedLemma: entry.pre.primaryLemma || undefined,
+                    contextSentence: entry.req.contextSentence || '',
+                    contextTranslation: entry.req.contextTranslation || '',
+                }));
+
+                const prompt = `You are an expert bilingual dictionary and language tutor.
+Analyze the following ${chunk.length} vocabulary items (${sourceLang.promptName} -> ${targetLang.promptName}).
+If a contextSentence is empty, provide the standard general definition and create a natural example sentence in ${sourceLang.promptName}.
+If detectedLemma is provided, explain the contextual word while providing the base dictionary lemma.
+${customInstruction}
+Items:
+${JSON.stringify(payloadItems, null, 2)}
+
+Return ONLY a valid JSON object with this exact schema:
+{
+  "results": [
+    {
+      "index": 0,
+      "word": "original word",
+      "lemma": "dictionary / base lemma form",
+      "reading": "phonetic transcription / furigana / pinyin / IPA",
+      "pos": "part of speech (noun, verb, phrase, etc.)",
+      "meaning": "clear definition in ${targetLang.promptName} suited for this context",
+      "grammarNotes": "brief 1-sentence note on conjugation, tense, nuance, or custom requested info if applicable",
+      "exampleSentence": "a simple, natural example sentence using this word",
+      "exampleTranslation": "translation of the example sentence in ${targetLang.promptName}"
+    }
+  ]
+}
+Only output the valid JSON object, no other commentary.`;
+
+                try {
+                    const raw = await this.llmService.callChat(role, {
+                        messages: [{ role: 'user', content: prompt }],
+                        jsonMode: true,
+                        temperature: 0.2,
+                    });
+                    const clean = (raw || '')
+                        .replace(/<think[\s\S]*?<\/think>/gi, '')
+                        .replace(/<thought[\s\S]*?<\/thought>/gi, '')
+                        .replace(/^```(?:json)?\s*/i, '')
+                        .replace(/\s*```$/i, '')
+                        .trim();
+                    const parsed = JSON.parse(clean) as {
+                        results?: Array<Record<string, unknown>>;
+                    };
+                    const resultList = Array.isArray(parsed?.results)
+                        ? parsed.results
+                        : [];
+
+                    for (const row of resultList) {
+                        const idx =
+                            typeof row.index === 'number'
+                                ? row.index
+                                : chunk.findIndex(
+                                      (e) => e.req.word === row.word,
+                                  );
+                        if (idx < 0 || idx >= chunk.length) continue;
+
+                        const entry = chunk[idx];
+                        const resolvedLemma =
+                            (typeof row.lemma === 'string' && row.lemma) ||
+                            entry.pre.primaryLemma ||
+                            entry.req.word;
+                        let reading =
+                            typeof row.reading === 'string' ? row.reading : '';
+                        if (entry.pre.adapter) {
+                            try {
+                                const deterministic =
+                                    await entry.pre.adapter.getWordReading(
+                                        entry.pre.primaryLemma ||
+                                            resolvedLemma ||
+                                            entry.req.word,
+                                    );
+                                if (deterministic) reading = deterministic;
+                            } catch {
+                                // Keep LLM reading
+                            }
+                        }
+
+                        finalResults[entry.originalIndex] = {
+                            word:
+                                (typeof row.word === 'string' && row.word) ||
+                                entry.req.word,
+                            lemma: resolvedLemma,
+                            reading: reading || entry.pre.reading,
+                            pos: typeof row.pos === 'string' ? row.pos : '',
+                            dictMeaning: entry.pre.dictMeaning || undefined,
+                            meaning:
+                                typeof row.meaning === 'string'
+                                    ? row.meaning
+                                    : '',
+                            grammarNotes:
+                                typeof row.grammarNotes === 'string'
+                                    ? row.grammarNotes
+                                    : '',
+                            exampleSentence:
+                                (typeof row.exampleSentence === 'string' &&
+                                    row.exampleSentence) ||
+                                entry.req.contextSentence,
+                            exampleTranslation:
+                                (typeof row.exampleTranslation === 'string' &&
+                                    row.exampleTranslation) ||
+                                entry.req.contextTranslation,
+                        };
+                    }
+                } catch (llmErr) {
+                    this.logger.warn(
+                        'Lookup',
+                        'Batch LLM lookup failed for chunk, falling back per-item:',
+                        llmErr,
+                    );
+                }
+            });
+        }
+
+        // 3. Fallback (no LLM active or missing items from batch) with bounded concurrency
+        const missingIndices = items
+            .map((_, idx) => idx)
+            .filter((idx) => preResolved[idx] !== null && finalResults[idx] === null);
+
+        if (missingIndices.length > 0) {
+            await this.runWithConcurrency(
+                missingIndices,
+                DICT_CONCURRENCY,
+                async (idx) => {
+                    const item = items[idx];
+                    const pre = preResolved[idx]!;
+                    if (role) {
+                        const single = await this.lookupWordDefinition(item);
+                        if (single.success && single.data) {
+                            finalResults[idx] = single.data;
+                            return;
+                        }
+                    }
+
+                    const generalMeaning = pre.dictMeaning
+                        ? null
+                        : await this.lookupGeneralDictMeaning(
+                              item.word,
+                              pre.primaryLemma,
+                              item.sourceLang,
+                              item.targetLang,
+                          );
+                    const fallbackMeaning =
+                        pre.dictMeaning ||
+                        generalMeaning ||
+                        (pre.primaryLemma
+                            ? `Base form: ${pre.primaryLemma}`
+                            : 'Tap to lookup or right-click to save');
+
+                    finalResults[idx] = {
+                        word: item.word,
+                        lemma: pre.primaryLemma || pre.detectedLemma || item.word,
+                        reading: pre.reading,
+                        pos: '',
+                        dictMeaning: pre.dictMeaning || undefined,
+                        meaning: fallbackMeaning,
+                        exampleSentence: item.contextSentence,
+                        exampleTranslation: item.contextTranslation,
+                    };
+                },
+            );
+        }
+
+        return { success: true, data: finalResults };
+    }
+
     async lookupWordDefinition(
         req: WordLookupRequest,
     ): Promise<{ success: boolean; data?: WordLookupResult; error?: string }> {
@@ -347,7 +708,7 @@ export class VocabService {
         } = req;
         if (!word) return { success: false, error: 'Word is required' };
 
-        const adapter = PhoneticAdapterFactory.getAdapter(sourceLang);
+        const adapter = PhoneticAdapterFactory.getAdapter(sourceLang.code);
         let detectedLemma = word;
         if (adapter) {
             try {
@@ -368,14 +729,14 @@ export class VocabService {
             try {
                 dictMeaning = await adapter.getMeaning(
                     primaryLemma || word,
-                    targetLang,
-                    { sourceLang },
+                    targetLang.code,
+                    { sourceLang: sourceLang.code },
                 );
                 if (!dictMeaning && primaryLemma) {
                     dictMeaning = await adapter.getMeaning(
                         word,
-                        targetLang,
-                        { sourceLang },
+                        targetLang.code,
+                        { sourceLang: sourceLang.code },
                     );
                 }
             } catch {
@@ -417,7 +778,7 @@ export class VocabService {
 Given the word or phrase "${word}" used in the context sentence:
 "${contextSentence}"${contextTranslation ? ` (Translation: "${contextTranslation}")` : ''}
 
-Language: ${sourceLang} -> ${targetLang}
+Language: ${sourceLang.promptName} -> ${targetLang.promptName}
 ${lemmaInstruction}
 ${customInstruction}
 Provide a concise, accurate JSON response with the following schema:
@@ -426,10 +787,10 @@ Provide a concise, accurate JSON response with the following schema:
   "lemma": "${primaryLemma || 'dictionary / base lemma form'}",
   "reading": "phonetic transcription / furigana / pinyin / IPA",
   "pos": "part of speech (noun, verb, phrase, etc.)",
-  "meaning": "clear definition in ${targetLang} suited for this context",
+  "meaning": "clear definition in ${targetLang.promptName} suited for this context",
   "grammarNotes": "brief 1-sentence note on conjugation, tense, nuance, inflection from root lemma, or custom requested info if applicable",
   "exampleSentence": "a simple, natural example sentence using this word",
-  "exampleTranslation": "translation of the example sentence in ${targetLang}"
+  "exampleTranslation": "translation of the example sentence in ${targetLang.promptName}"
 }
 Only output the valid JSON object, no other commentary.`;
 
@@ -499,15 +860,15 @@ Only output the valid JSON object, no other commentary.`;
                 ) {
                     generalMeaning = await generalAdapter.getMeaning(
                         primaryLemma || word,
-                        targetLang,
-                        { sourceLang },
+                        targetLang.code,
+                        { sourceLang: sourceLang.code },
                     );
                     // If lookup using primaryLemma yielded nothing, try raw word
                     if (!generalMeaning && primaryLemma) {
                         generalMeaning = await generalAdapter.getMeaning(
                             word,
-                            targetLang,
-                            { sourceLang },
+                            targetLang.code,
+                            { sourceLang: sourceLang.code },
                         );
                     }
                 }

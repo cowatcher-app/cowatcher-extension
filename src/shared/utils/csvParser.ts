@@ -149,21 +149,7 @@ export function matchHeaderField(header: string): CsvFieldType | null {
         return 'sentenceTranslation';
     }
 
-    // 4. Sentence (Original / Example)
-    if (
-        norm.includes('sentence') ||
-        norm.includes('context') ||
-        norm.includes('example') ||
-        norm.includes('例句') ||
-        norm.includes('原句') ||
-        norm.includes('字幕') ||
-        norm.includes('台词') ||
-        norm.includes('语境')
-    ) {
-        return 'sentence';
-    }
-
-    // 5. Meaning / Definition
+    // 4. Meaning / Definition (checked before `sentence` so "Contextual Meaning" doesn't match `context`)
     if (
         norm.includes('meaning') ||
         norm.includes('definition') ||
@@ -177,6 +163,20 @@ export function matchHeaderField(header: string): CsvFieldType | null {
         norm === '翻译'
     ) {
         return 'meaning';
+    }
+
+    // 5. Sentence (Original / Example)
+    if (
+        norm.includes('sentence') ||
+        norm.includes('context') ||
+        norm.includes('example') ||
+        norm.includes('例句') ||
+        norm.includes('原句') ||
+        norm.includes('字幕') ||
+        norm.includes('台词') ||
+        norm.includes('语境')
+    ) {
+        return 'sentence';
     }
 
     // 6. Phonetic (Reading / Furigana / Pinyin / IPA)

@@ -23,14 +23,20 @@ export interface LearningCueItem {
     tokens: SubtitleToken[];
 }
 
+import { LanguageInfo } from '../value-objects/Language';
+
 export interface WordLookupRequest {
     word: string;
     contextSentence: string;
     contextTranslation?: string;
-    sourceLang: string;
-    targetLang: string;
+    sourceLang: LanguageInfo;
+    targetLang: LanguageInfo;
     customPrompt?: string; // Optional user prompt injection / guidelines
     preferredRole?: 'vocab' | 'supervisor' | 'translator'; // Preferred LLM role (vocab with fallback to supervisor/translator)
+}
+
+export interface BatchWordLookupRequest {
+    items: WordLookupRequest[];
 }
 
 export interface WordLookupResult {

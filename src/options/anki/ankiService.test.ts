@@ -15,9 +15,14 @@ vi.mock('@shared/infrastructure/storage/BrowserStorageFactory', () => ({
     },
 }));
 
+const mockFetchAudioDetailed = vi.fn().mockResolvedValue({ base64: null });
+
 vi.mock('@shared/infrastructure/audio/TtsAudioService', () => ({
     TtsAudioService: {
         fetchAudioBase64: vi.fn().mockResolvedValue(null),
+        fetchAudioBase64Detailed: (...args: unknown[]) =>
+            mockFetchAudioDetailed(...args),
+        getAudioUrl: (w: string) => `https://translate.google.com/translate_tts?q=${w}`,
     },
 }));
 
@@ -406,5 +411,58 @@ describe('Anki export unit tests (deduplication, deck discovery, styling)', () =
         });
         expect(noneCard.fields.Front).toBe('木漏れ日');
         expect(noneCard.fields.Reading).toBe('');
+    });
+
+    it('pauses on HTTP 429 rate limit preserving progress, and resumes from the interrupted word', async () => {
+        const items = [
+            makeVocabItem('alpha', { meaning: 'a', sourceLang: 'en' }),
+            makeVocabItem('beta', { meaning: 'b', sourceLang: 'en' }),
+            makeVocabItem('gamma', { meaning: 'c', sourceLang: 'en' }),
+        ];
+
+        mockFetchAudioDetailed
+            .mockResolvedValueOnce({ base64: 'AAA=' })
+            .mockResolvedValueOnce({
+                base64: null,
+                rateLimited: true,
+                challengeUrl: 'https://www.google.com/sorry/index?continue=123',
+                status: 429,
+            });
+
+        const paused = await service.syncToAnki(items, {
+            deckName: 'English',
+            enableTts: true,
+            ttsMode: 'edge',
+            voiceLang: 'en',
+        });
+
+        expect(paused.success).toBe(false);
+        expect(paused.rateLimited).toBe(true);
+        expect(paused.challengeUrl).toContain('/sorry/index');
+        expect(paused.resumeState?.nextIndex).toBe(1);
+        expect(paused.resumeState?.audioMapEntries).toHaveLength(1);
+        expect(state.addedNotes).toHaveLength(0);
+
+        // Now user completes verification and resumes
+        mockFetchAudioDetailed
+            .mockResolvedValueOnce({ base64: 'BBB=' })
+            .mockResolvedValueOnce({ base64: 'CCC=' });
+
+        const resumed = await service.syncToAnki(
+            items,
+            {
+                deckName: 'English',
+                enableTts: true,
+                ttsMode: 'edge',
+                voiceLang: 'en',
+            },
+            { resumeState: paused.resumeState },
+        );
+
+        expect(resumed.success).toBe(true);
+        expect(resumed.added).toBe(3);
+        expect(state.addedNotes).toHaveLength(3);
+        // alpha was NOT re-fetched (total 4 calls: alpha, beta[429], beta, gamma)
+        expect(mockFetchAudioDetailed).toHaveBeenCalledTimes(4);
     });
 });

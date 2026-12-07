@@ -2,6 +2,7 @@ import { AnkiConnectClient } from './ankiClient';
 import {
     AnkiExportOptions,
     AnkiExportResult,
+    AnkiSyncControlOptions,
     VocabExportItem,
 } from './ankiTypes';
 import {
@@ -188,6 +189,7 @@ export class AnkiService {
     async syncToAnki(
         items: VocabExportItem[],
         options: AnkiExportOptions,
+        control?: AnkiSyncControlOptions,
     ): Promise<AnkiExportResult> {
         const deckName = options.deckName.trim() || 'CoWatcher';
         const result: AnkiExportResult = {
@@ -220,25 +222,62 @@ export class AnkiService {
         }
 
         // 2. Audio pre-fetching & media storage if Edge TTS mode is enabled
-        const audioMap = new Map<string, string>();
+        const audioMap = new Map<string, string>(
+            control?.resumeState?.audioMapEntries || [],
+        );
+        const startIndex = Math.max(0, control?.resumeState?.nextIndex ?? 0);
         if (options.enableTts && options.ttsMode === 'edge') {
-            for (let i = 0; i < items.length; i++) {
+            for (let i = startIndex; i < items.length; i++) {
                 const item = items[i];
                 const rawWord = item.word.word.trim();
+                control?.onProgress?.(i, items.length, rawWord);
                 if (!rawWord) continue;
                 const voiceLang =
                     item.word.sourceLang || options.voiceLang || 'ja_JP';
                 try {
-                    const audioBase64 = await TtsAudioService.fetchAudioBase64(
-                        rawWord,
-                        voiceLang,
-                    );
-                    if (audioBase64) {
+                    const ttsRes =
+                        typeof TtsAudioService.fetchAudioBase64Detailed ===
+                        'function'
+                            ? await TtsAudioService.fetchAudioBase64Detailed(
+                                  rawWord,
+                                  voiceLang,
+                              )
+                            : {
+                                  base64: await TtsAudioService.fetchAudioBase64(
+                                      rawWord,
+                                      voiceLang,
+                                  ),
+                              };
+
+                    if (ttsRes.rateLimited) {
+                        return {
+                            success: false,
+                            added: 0,
+                            duplicate: 0,
+                            errors: [
+                                `Google TTS rate-limited (HTTP 429) at ${i + 1}/${items.length} ("${rawWord}"). Complete verification in browser and click Resume.`,
+                            ],
+                            deckName,
+                            rateLimited: true,
+                            challengeUrl:
+                                ttsRes.challengeUrl ||
+                                TtsAudioService.getAudioUrl(rawWord, voiceLang),
+                            resumeState: {
+                                nextIndex: i,
+                                audioMapEntries: Array.from(audioMap.entries()),
+                            },
+                        };
+                    }
+
+                    if (ttsRes.base64) {
                         const safeWord = rawWord
                             .replace(/[^\w\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af]/g, '_')
                             .slice(0, 20);
                         const filename = `cowatcher_${voiceLang}_${safeWord}_${Date.now()}_${i}.mp3`;
-                        await this.client.storeMediaFile(filename, audioBase64);
+                        await this.client.storeMediaFile(
+                            filename,
+                            ttsRes.base64,
+                        );
                         audioMap.set(`${i}_${rawWord}`, filename);
                     }
                 } catch {

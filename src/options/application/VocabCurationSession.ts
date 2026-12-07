@@ -65,6 +65,17 @@ export class VocabCurationSession {
         return this.primaryEpisode?.sourceLanguage || 'ja';
     }
 
+    get targetLanguage(): string {
+        return this.primaryEpisode?.targetLanguage || 'zh-CN';
+    }
+
+    updateLanguages(sourceLang: string, targetLang: string): void {
+        for (const ep of this.episodes) {
+            ep.sourceLanguage = sourceLang;
+            ep.targetLanguage = targetLang;
+        }
+    }
+
     findEpisodeForWord(word: CuratedVocabWord): EpisodeVocabData | undefined {
         if (word.originEpisodeId) {
             return this.episodes.find((e) => e.movieId === word.originEpisodeId);

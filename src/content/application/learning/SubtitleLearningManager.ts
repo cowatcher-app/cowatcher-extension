@@ -12,6 +12,7 @@ import { SubtitleLearningPopover } from '../../presentation/SubtitleLearningPopo
 import { ISubtitleSelectionListener } from '../../presentation/SubtitleSelectionController';
 import { Logger } from '@shared/utils/logger';
 import { normalizeLanguageCode } from '@shared/domain/phonetic/IPhoneticAdapter';
+import { Language } from '@shared/domain/value-objects/Language';
 
 interface SegmentData {
     segment: string;
@@ -487,8 +488,8 @@ export class SubtitleLearningManager implements ISubtitleSelectionListener {
                 word,
                 contextSentence: selection.originalText,
                 contextTranslation: selection.translatedText,
-                sourceLang: effectiveSourceLang,
-                targetLang: this.currentTargetLang,
+                sourceLang: Language.resolve(effectiveSourceLang),
+                targetLang: Language.resolve(this.currentTargetLang),
             })
             .then((res) => {
                 if (res && res.success && res.data) {
@@ -661,8 +662,8 @@ export class SubtitleLearningManager implements ISubtitleSelectionListener {
                 word,
                 contextSentence: cueText,
                 contextTranslation: translatedText,
-                sourceLang: effectiveSourceLang,
-                targetLang: this.currentTargetLang,
+                sourceLang: Language.resolve(effectiveSourceLang),
+                targetLang: Language.resolve(this.currentTargetLang),
             })
             .then((res) => {
                 if (res && res.success && res.data) {
